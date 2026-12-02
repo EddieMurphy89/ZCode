@@ -14,6 +14,8 @@ ZCode v2 第一版实现遵循本文的 L2 runtime 契约：工具本身只表�
 
 实现状态（2026-07-08 安全边界调整）：ZCode 的 `WebFetch` 请求从 agent runtime 所在机器发出，而不是强制经过远端 WebFetch proxy。移除外部 `domain_info` 后，当前只保留 URL 字面量层面的本地/私网目标阻断：普通域名不做本地 DNS lookup preflight，避免公网目标因为本机 DNS 慢或企业网络解析策略在真实 fetch 前失败；字面量 IP、`.localhost` 等本地目标仍在进入 `HttpClientPort` 前阻断。IP 解析和基础 range 判断复用 `ipaddr.js`，ZCode 只保留 WebFetch 专用 public policy、IPv4-mapped IPv6、DNS64 `64:ff9b::/96` 解包、`198.18.0.0/15`、`64:ff9b:1::/48`、`100::/64`、`2001:2::/48`、`2001:10::/28`、`2001:20::/28` 等 URL 字面量安全覆盖。该 guard 不能被 `network.noProxy` / `NO_PROXY` 绕过。
 
+实现状态（安全边界补充）：URL 字面量检查无法判断域名最终连到哪里。`WebFetch` 的 egress guard 现在会在每次真实 GET 前用 `node:dns/promises` 解析域名的全部 A/AAAA 记录，任一记录落在 loopback、private、link-local 等非公网范围即阻断；解析失败、无记录或解析超出请求预算同样按阻断处理，且不把解析出的地址回显到工具错误里。公网域名与公网 IP 字面量的行为不变，字面量仍不需要本地解析。
+
 ## 输入契约
 
 `WebFetch` 输入是严格对象：
@@ -31,9 +33,10 @@ ZCode v2 第一版实现遵循本文的 L2 runtime 契约：工具本身只表�
 - URL 不能携带 username/password，避免凭据进入日志、权限规则和模型上下文。
 - host 必须先满足公开域名形态：hostname 至少包含两个以 `.` 分隔的片段。该规则会拒绝
   `localhost` 等 single-label host。
-- 每次真实 GET 前必须执行 URL 字面量 egress guard：拒绝 `.localhost`、loopback、
+- 每次真实 GET 前必须执行 egress guard：拒绝 `.localhost`、loopback、
   link-local、private、carrier-grade NAT、multicast、unspecified、broadcast、reserved 等
-  非公网字面量 IP。普通域名不再做本地 DNS resolve preflight；IP parse/range 使用
+  非公网字面量 IP；普通域名先解析全部 A/AAAA 记录，任一记录非公网即拒绝，解析失败、
+  无记录或解析超出请求预算同样拒绝。IP parse/range 使用
   `ipaddr.js`，同时对 IPv4-mapped IPv6 和 DNS64 `64:ff9b::/96` 解包后复用 IPv4 public
   policy；`198.18.0.0/15`、`64:ff9b:1::/48`、`100::/64`、`2001:2::/48`、
   `2001:10::/28`、`2001:20::/28` 等库标记为 unicast 但不应被
@@ -214,11 +217,11 @@ ZCode 如果支持 WebFetch 摘要，也应把版权和引用限制放在 `WebFe
 - 自定义 CA 至少支持 `network.caCertFile` 和 `ZCODE_AGENT_CA_CERT`；标准 CA 变量只由 runtime 派生给受控子进程。
 - WebFetch 自己不得重新解析这些环境变量，必须完全复用 `HttpClientPort` 的统一解析逻辑。
 - WebFetch 通过 `HttpClientPort` 使用普通 HTTP 总请求超时，默认 60000ms；该超时不适用于 provider SSE 等长流式请求。
-- WebFetch 请求必须在 tool handler 层执行 URL 字面量 egress policy，再进入 `HttpClientPort`。
+- WebFetch 请求必须在 tool handler 层执行 egress policy，再进入 `HttpClientPort`。
   修复原因：ZCode WebFetch 不强制经过远端 WebFetch proxy；
   移除外部 `domain_info` 后，只依赖普通 HTTP proxy / noProxy 会让模型驱动的 GET 访问
-  agent runtime 所在机器的本地服务、云 metadata endpoint 或内网地址。当前策略暂不对普通
-  域名做本地 DNS lookup，只阻断 URL 中直接出现的本地/私网目标。
+  agent runtime 所在机器的本地服务、云 metadata endpoint 或内网地址。普通域名同样要按
+  解析结果判断：只检查 URL 字面量会放过解析到内网地址的域名，因此解析失败也算阻断。
 - URL 字面量 egress guard 必须早于代理/noProxy 解析生效，不能被 `NO_PROXY=127.0.0.1` 等配置绕过。
 
 请求字段：
@@ -238,7 +241,7 @@ ZCode 如果支持 WebFetch 摘要，也应把版权和引用限制放在 `WebFe
 
 已覆盖测试：
 
-- `packages/core/tests/webfetch-tool.test.ts` 覆盖显式 HTTP URL 规范化为 HTTPS、HTML 转 markdown 后交给 lite model、模型可见结果只返回 `result`、内存 cache 命中仍按新 prompt 处理、literal local/private IP 拒绝、`.localhost` 拒绝、普通域名不触发 DNS preflight、DNS64 私网字面量映射拒绝、公网 IP 字面量允许、`198.18.0.0/15` / `64:ff9b:1::/48` / `100::/64` / `2001:2::/48` / `2001:10::/28` / `2001:20::/28` 特殊段拒绝、cross-host redirect 拒绝、single-label host 拒绝、网络 pending/complete/error 状态事件。
+- `packages/core/tests/webfetch-tool.test.ts` 覆盖显式 HTTP URL 规范化为 HTTPS、HTML 转 markdown 后交给 lite model、模型可见结果只返回 `result`、内存 cache 命中仍按新 prompt 处理、literal local/private IP 拒绝、`.localhost` 拒绝、普通域名解析后放行、解析到非公网地址拒绝（含重定向每跳重新解析）、DNS64 私网字面量映射拒绝、公网 IP 字面量允许、`198.18.0.0/15` / `64:ff9b:1::/48` / `100::/64` / `2001:2::/48` / `2001:10::/28` / `2001:20::/28` 特殊段拒绝、cross-host redirect 拒绝、single-label host 拒绝、网络 pending/complete/error 状态事件。
 - `packages/core/tests/permission-service.test.ts` 覆盖 WebFetch project rule 使用规范化 `domain:<hostname>` 匹配，以及 domain deny 覆盖完整 URL allow。
 - `packages/core/tests/tool-contracts.test.ts` 覆盖 WebFetch tool contract 声明为 `sideEffectScope: network` 且需要审批。
 - `packages/adapters/tests/http.test.ts` 覆盖 `HttpClientPort` trace header、`ZCODE_HTTP_PROXY`、runtime 封存代理、`network.noProxy`、`ZCODE_AGENT_CA_CERT`、标准代理/证书变量过滤、响应大小上限和 unsupported protocol；`packages/adapters/tests/http-response-status.test.ts` 覆盖走代理时上游回 `999` / `204` / `304` 原样带回、不打死进程。

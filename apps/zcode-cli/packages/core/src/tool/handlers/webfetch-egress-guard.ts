@@ -1,4 +1,7 @@
+import type { LookupAddress } from "node:dns";
+import { lookup } from "node:dns/promises";
 import ipaddr from "ipaddr.js";
+import { DEFAULT_WEBFETCH_TIMEOUT_MS } from "./webfetch-constants.js";
 import { webFetchError } from "./webfetch-errors.js";
 
 const IPV4_BENCHMARK_NETWORK = ipaddr.parseCIDR("198.18.0.0/15") as [ipaddr.IPv4, number];
@@ -11,7 +14,7 @@ const SPECIAL_USE_IPV6_NETWORKS: Array<[ipaddr.IPv6, number]> = [
 ];
 const DNS64_WELL_KNOWN_PREFIX = [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0];
 
-export function assertWebFetchLiteralEgress(url: URL): void {
+export async function assertWebFetchEgress(url: URL): Promise<void> {
   const hostname = normalizeHostname(url.hostname);
 
   if (isLocalHostname(hostname)) {
@@ -21,10 +24,23 @@ export function assertWebFetchLiteralEgress(url: URL): void {
     });
   }
 
-  // DNS preflight 在部分网络下 1s 内无法完成，会让公网 URL 在真实 fetch 前失败。
-  // 当前只保留 URL 字面量层面的本地/私网目标阻断，不对普通域名做本地 DNS 解析。
-  if (!isIpLiteral(hostname)) return;
-  assertPublicIpAddress(hostname, { hostname, url });
+  if (isIpLiteral(hostname)) {
+    assertPublicIpAddress(hostname, { hostname, url });
+    return;
+  }
+
+  // 域名文本不决定出网边界，解析结果才决定：每个真实 GET（含每一次同主机重定向）之前
+  // 都按当前 URL 重新解析，任一 A/AAAA 记录落在本地/私网/链路本地范围即阻断；解析失败、
+  // 无记录或解析超时同样阻断。
+  const addresses = await resolveEgressAddresses(hostname, url);
+  for (const address of addresses) {
+    if (isPublicIpAddress(address)) continue;
+    // WebFetch 的错误会进入模型上下文，不能把域名解析出的内网地址当作探测结果回显。
+    throw webFetchError("EgressBlocked", "WebFetch cannot access private or local addresses", {
+      hostname,
+      url: url.toString(),
+    });
+  }
 }
 
 function assertPublicIpAddress(address: string, context: { hostname: string; url: URL }): void {
@@ -35,6 +51,43 @@ function assertPublicIpAddress(address: string, context: { hostname: string; url
     hostname: context.hostname,
     url: context.url.toString(),
   });
+}
+
+async function resolveEgressAddresses(hostname: string, url: URL): Promise<string[]> {
+  const addresses = await lookupAddresses(hostname, url);
+  if (addresses.length === 0) {
+    throw unresolvableHostnameError(hostname, url);
+  }
+  return addresses.map((entry) => entry.address);
+}
+
+// 解析预检与它守护的请求共用同一时间预算：不用 1s 这类短超时误伤慢网络下的公网 URL，
+// 也不会在解析器无响应时让工具调用无限挂起。超时按阻断处理。
+function lookupAddresses(hostname: string, url: URL): Promise<LookupAddress[]> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(unresolvableHostnameError(hostname, url));
+    }, DEFAULT_WEBFETCH_TIMEOUT_MS);
+    lookup(hostname, { all: true, verbatim: true }).then(
+      (addresses) => {
+        clearTimeout(timer);
+        resolve(addresses);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(unresolvableHostnameError(hostname, url, error));
+      },
+    );
+  });
+}
+
+function unresolvableHostnameError(hostname: string, url: URL, cause?: unknown): Error {
+  return webFetchError(
+    "EgressBlocked",
+    `WebFetch cannot resolve a public address for ${hostname}`,
+    { hostname, url: url.toString() },
+    cause,
+  );
 }
 
 function isPublicIpAddress(address: string): boolean {

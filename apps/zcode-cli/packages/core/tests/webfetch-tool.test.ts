@@ -20,6 +20,8 @@ import { createTestModelFormatProperties } from "./test-runtime-model.js";
 
 const dnsLookupMock = vi.hoisted(() => vi.fn());
 
+const PUBLIC_DNS_ADDRESS = "93.184.216.34";
+
 vi.mock("node:dns/promises", () => ({
   lookup: dnsLookupMock,
 }));
@@ -28,7 +30,9 @@ describe("WebFetch tool", () => {
   beforeEach(() => {
     clearWebFetchCacheForTests();
     dnsLookupMock.mockReset();
-    dnsLookupMock.mockRejectedValue(new Error("DNS lookup should not run for WebFetch"));
+    // Hostname URLs are resolved by the egress guard before the request; default to a
+    // public answer so only the tests that target resolution behaviour override it.
+    dnsLookupMock.mockResolvedValue([{ address: PUBLIC_DNS_ADDRESS, family: 4 }]);
   });
 
   it("upgrades explicit http URLs before fetching and answers with the active model", async () => {
@@ -122,24 +126,148 @@ describe("WebFetch tool", () => {
     expect(model.generateText).not.toHaveBeenCalled();
   });
 
-  it("fetches hostname URLs without DNS preflight", async () => {
+  it("resolves hostname URLs before fetching", async () => {
     const httpClient = createHttpClient([
       response({
         body: "hostname content",
         contentType: "text/plain",
-        url: "https://internal.example.com/status",
+        url: "https://example.com/status",
       }),
     ]);
     const model = createTestModel("hostname answer");
 
     const output = await webFetchHandler(
-      { url: "https://internal.example.com/status", prompt: "Summarize" },
+      { url: "https://example.com/status", prompt: "Summarize" },
       createContext({ httpClient, model }),
     );
 
     expect(output.result).toBe("hostname answer");
-    expect(dnsLookupMock).not.toHaveBeenCalled();
+    expect(dnsLookupMock).toHaveBeenCalledWith("example.com", { all: true, verbatim: true });
     expect(getContentRequestCalls(httpClient)).toHaveLength(1);
+  });
+
+  it.each([
+    ["127.0.0.1", "loopback IPv4"],
+    ["10.4.0.9", "private IPv4"],
+    ["169.254.169.254", "link-local metadata IPv4"],
+    ["::1", "loopback IPv6"],
+    ["fd00::10", "unique-local IPv6"],
+    ["fe80::1", "link-local IPv6"],
+  ])("rejects a hostname that resolves to %s %s before fetching", async (address, _label) => {
+    dnsLookupMock.mockResolvedValue([{ address, family: address.includes(":") ? 6 : 4 }]);
+    const httpClient = createHttpClient([]);
+    const model = createTestModel("unused");
+
+    const failure = await webFetchHandler(
+      { url: "https://git.corp.example/report", prompt: "Summarize" },
+      createContext({ httpClient, model }),
+    ).then(
+      () => undefined,
+      (error: unknown) => error as { context?: unknown; message?: string },
+    );
+
+    expect(failure).toMatchObject({
+      context: {
+        hostname: "git.corp.example",
+        webFetchCode: "webfetch_egress_blocked",
+      },
+    });
+    // The resolved address must not be echoed back into the model context.
+    expect(String(failure?.message)).not.toContain(address);
+    expect(httpClient.request).not.toHaveBeenCalled();
+    expect(model.generateText).not.toHaveBeenCalled();
+  });
+
+  it("rejects a hostname when any resolved address is non-public", async () => {
+    dnsLookupMock.mockResolvedValue([
+      { address: PUBLIC_DNS_ADDRESS, family: 4 },
+      { address: "10.0.0.5", family: 4 },
+    ]);
+    const httpClient = createHttpClient([]);
+    const model = createTestModel("unused");
+
+    await expect(
+      webFetchHandler(
+        { url: "https://mixed.corp.example/report", prompt: "Summarize" },
+        createContext({ httpClient, model }),
+      ),
+    ).rejects.toMatchObject({
+      context: {
+        hostname: "mixed.corp.example",
+        webFetchCode: "webfetch_egress_blocked",
+      },
+    });
+    expect(httpClient.request).not.toHaveBeenCalled();
+    expect(model.generateText).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the hostname cannot be resolved", async () => {
+    dnsLookupMock.mockRejectedValue(new Error("getaddrinfo ENOTFOUND unresolvable.example"));
+    const httpClient = createHttpClient([]);
+    const model = createTestModel("unused");
+
+    await expect(
+      webFetchHandler(
+        { url: "https://unresolvable.example/status", prompt: "Summarize" },
+        createContext({ httpClient, model }),
+      ),
+    ).rejects.toMatchObject({
+      context: {
+        hostname: "unresolvable.example",
+        webFetchCode: "webfetch_egress_blocked",
+      },
+    });
+    expect(httpClient.request).not.toHaveBeenCalled();
+    expect(model.generateText).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the resolver returns no addresses", async () => {
+    dnsLookupMock.mockResolvedValue([]);
+    const httpClient = createHttpClient([]);
+    const model = createTestModel("unused");
+
+    await expect(
+      webFetchHandler(
+        { url: "https://empty.example/status", prompt: "Summarize" },
+        createContext({ httpClient, model }),
+      ),
+    ).rejects.toMatchObject({
+      context: {
+        hostname: "empty.example",
+        webFetchCode: "webfetch_egress_blocked",
+      },
+    });
+    expect(httpClient.request).not.toHaveBeenCalled();
+    expect(model.generateText).not.toHaveBeenCalled();
+  });
+
+  it("re-resolves a permitted redirect target before following it", async () => {
+    dnsLookupMock
+      .mockResolvedValueOnce([{ address: PUBLIC_DNS_ADDRESS, family: 4 }])
+      .mockResolvedValueOnce([{ address: "10.0.0.5", family: 4 }]);
+    const httpClient = createHttpClient([
+      response({
+        headers: { location: "https://redirect.example/next" },
+        status: 301,
+        url: "https://redirect.example/start",
+      }),
+    ]);
+    const model = createTestModel("unused");
+
+    await expect(
+      webFetchHandler(
+        { url: "https://redirect.example/start", prompt: "Summarize" },
+        createContext({ httpClient, model }),
+      ),
+    ).rejects.toMatchObject({
+      context: {
+        hostname: "redirect.example",
+        webFetchCode: "webfetch_egress_blocked",
+      },
+    });
+    expect(dnsLookupMock).toHaveBeenCalledTimes(2);
+    expect(getContentRequestCalls(httpClient)).toHaveLength(1);
+    expect(model.generateText).not.toHaveBeenCalled();
   });
 
   it("rejects localhost-style hostnames as invalid URLs before fetching", async () => {

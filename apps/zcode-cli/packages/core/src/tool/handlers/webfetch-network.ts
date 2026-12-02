@@ -14,7 +14,7 @@ import {
   WEBFETCH_USER_AGENT,
 } from "./webfetch-constants.js";
 import { extractReadableContent, maybePersistRawContent } from "./webfetch-content.js";
-import { assertWebFetchLiteralEgress } from "./webfetch-egress-guard.js";
+import { assertWebFetchEgress } from "./webfetch-egress-guard.js";
 import { webFetchError } from "./webfetch-errors.js";
 import { emitNetworkRequestStatus, traceFromContext } from "./webfetch-trace.js";
 import type {
@@ -49,9 +49,10 @@ export async function fetchAndExtractContent(options: {
   let response: HttpClientResponse | undefined;
 
   for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount += 1) {
-    // ZCode WebFetch 从 agent runtime 所在机器出网；移除 DNS preflight 后，
-    // 每个真实 GET 前仍要阻断 URL 字面量本地/私网目标，避免 NO_PROXY 绕过安全边界。
-    await assertWebFetchLiteralEgress(currentUrl);
+    // ZCode WebFetch 从 agent runtime 所在机器出网；每个真实 GET（含每一次同主机重定向）前
+    // 都要按当前 URL 重新校验目标：字面量本地/私网 IP 直接阻断，域名先解析出全部 A/AAAA
+    // 记录再逐条校验，解析失败/无记录/超时也按阻断处理。
+    await assertWebFetchEgress(currentUrl);
 
     const requestId = `net_${crypto.randomUUID()}`;
     const requestStartedAt = new Date();
